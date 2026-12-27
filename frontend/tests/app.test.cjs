@@ -7,7 +7,7 @@ global.window = {
 
 async function main() {
   const {
-    FRONTEND_VERSION,
+    reviewUTC,
     PAGE_SIZE,
     THUMBNAIL_CACHE_LIMIT,
     cacheThumbnail,
@@ -27,7 +27,6 @@ async function main() {
     }));
   }
 
-  assert.equal(FRONTEND_VERSION, '2.2.1');
   assert.equal(PAGE_SIZE, 100);
 
   const files = makeFiles(10000);
@@ -46,6 +45,15 @@ async function main() {
   assert.deepEqual(nameMatches.map((file) => file.index), [1]);
   const attentionMatches = filterFiles(files, 'attention');
   assert.ok(attentionMatches.every((file) => file.state === 'ambiguous' || file.state === 'unreadable'));
+
+  const proposals = [
+    { index: 0, repairable: true, utcBefore: '04:39', utcAfter: '04:39' },
+    { index: 1, repairable: true, utcBefore: '04:39', utcAfter: '05:39' },
+    { index: 2, repairable: true, utcAfter: '05:39' },
+    { index: 3, repairable: false },
+  ];
+  assert.deepEqual(proposals.filter(f => f.repairable && !reviewUTC(f)).map(f => f.index), [0]);
+  assert.deepEqual(filterFiles(proposals, 'all', '', 'all', 'utc').map(f => f.index), [1, 2]);
 
   const crossPage = selectionSummary(new Set([1, 101, 202]), [{index: 1}, {index: 2}]);
   assert.deepEqual(crossPage, {total: 3, onPage: 1, hidden: 2}, '跨页选择应显示隐藏选择数量');

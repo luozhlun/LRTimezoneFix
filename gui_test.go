@@ -44,7 +44,7 @@ func TestValidateRepairIndices(t *testing.T) {
 
 func TestGUIAppCancelScan(t *testing.T) {
 	app := newGUIApp()
-	ctx, err := app.beginScanOperation()
+	ctx, err := app.beginOperation("scan")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -94,7 +94,7 @@ func TestGUIProgressGateThrottlesIntermediateEvents(t *testing.T) {
 func TestGUIAppShutdownCancelsScanAndDropsSession(t *testing.T) {
 	app := newGUIApp()
 	app.sessions["old"] = &guiSession{Results: []analysisResult{{File: "old.jpg"}}}
-	ctx, err := app.beginScanOperation()
+	ctx, err := app.beginOperation("scan")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -169,5 +169,44 @@ func TestGetThumbnailIntegration(t *testing.T) {
 	}
 	if !strings.HasPrefix(thumbnail, "data:image/jpeg;base64,") {
 		t.Fatalf("unexpected embedded thumbnail: %.40q", thumbnail)
+	}
+}
+
+func TestDropDeduplicatesFoldersAndFiles(t *testing.T) {
+	root := t.TempDir()
+	sub := filepath.Join(root, "旅行")
+	if err := os.Mkdir(sub, 0700); err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(sub, "01.jpg")
+	raw := filepath.Join(root, "01.NEF")
+	backup := filepath.Join(root, "ExifTool_Backup_20260317_110531")
+	if err := os.Mkdir(backup, 0700); err != nil {
+		t.Fatal(err)
+	}
+	original := filepath.Join(backup, "01.jpg")
+	for _, name := range []string{file, raw, original} {
+		if err := os.WriteFile(name, nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	files, _, err := resolveGUISelection(GUISelection{Mode: "drop", Files: []string{root, file, sub, raw, backup, original}})
+	if err != nil || len(files) != 1 || files[0] != file {
+		t.Fatalf("drop: %v, %v", files, err)
+	}
+}
+
+func TestStopRepairDoesNotReleaseOperation(t *testing.T) {
+	app := newGUIApp()
+	ctx, err := app.beginOperation("repair")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer app.endOperation()
+	if app.CancelScan() || !app.StopRepair() || !errors.Is(ctx.Err(), context.Canceled) {
+		t.Fatal("repair can only be stopped by a repair stop request")
+	}
+	if _, err := app.beginOperation("scan"); err == nil {
+		t.Fatal("a scan cannot start while the current repair finishes")
 	}
 }

@@ -238,6 +238,28 @@ func TestPersistentRepairJPEGAndXMP(t *testing.T) {
 			t.Fatalf("second scan: %+v", again)
 		}
 	}
+	// Digest maintenance must not rewrite independently edited XMP dates.
+	if _, stderr, err := session.RunFiles(dir, []string{filepath.Base(jpg)}, "-overwrite_original",
+		"-Photoshop:IPTCDigest=00000000000000000000000000000000", "-XMP-photoshop:DateCreated=2025:10:01 11:30:00+08:00"); err != nil {
+		t.Fatalf("prepare maintenance: %v: %s", err, stderr)
+	}
+	m, err := readMetadataWithRunner(session, jpg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	maintenance := analyzePhotoMetadata(jpg, m)
+	if maintenance.State != stateMarkerMaintenance {
+		t.Fatalf("expected digest maintenance, got %v", maintenance.State)
+	}
+	if err := repairFileWithRunner(session, &maintenance, "20260906_130000", time.Now()); err == nil || !strings.Contains(err.Error(), "备份文件已存在") {
+		t.Fatalf("refuse existing backup: %v", err)
+	}
+	if err := repairFileWithRunner(session, &maintenance, "20260906_130001", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if maintenance.Meta.XMPDateCreated != m.XMPDateCreated || maintenance.Meta.IPTCDigest != m.CurrentIPTCDigest {
+		t.Fatal("expected only the stale digest to change")
+	}
 	// Command failure must be reported without desynchronizing the next request.
 	if out, stderr, err := session.RunFiles(dir, []string{"missing.jpg"}, "-XMP-xmp:Rating=1"); err == nil {
 		t.Fatalf("write failure not reported: %s / %s", out, stderr)
@@ -292,7 +314,8 @@ func TestGPSUTCRepairIntegration(t *testing.T) {
 		if !r.Repairable() || r.TargetOffset != "+00:00" {
 			t.Fatalf("GPS must override legacy +06:00: %+v", r)
 		}
-		if err := repairFileWithRunner(session, &r, "20261015_120000", time.Now()); err != nil {
+		before, repairedAt := r, time.Now()
+		if err := repairFileWithRunner(session, &r, "20261015_120000", repairedAt); err != nil {
 			t.Fatal(err)
 		}
 		if !isXMP(file) {
@@ -311,7 +334,7 @@ func TestGPSUTCRepairIntegration(t *testing.T) {
 		if !isXMP(file) && (!strings.HasSuffix(after.XMPCreateDate, "Z") || !strings.Contains(after.UserComment, "utc-preserved=no")) {
 			t.Fatalf("expected XMP Z and accurate UTC audit marker: %+v", after)
 		}
-		if err := verifyRepair(r, after, buildAuditMarker(r, time.Now())); err != nil {
+		if err := verifyRepair(before, after, buildAuditMarker(before, repairedAt)); err != nil {
 			t.Fatal(err)
 		}
 		if again := analyzePhotoMetadata(file, after); again.State != stateConsistent {
@@ -465,12 +488,17 @@ func checkXMPRepair(t *testing.T, tool, file string) {
 	if !strings.Contains(after.XMPDateTimeOriginal, "+09:00") {
 		t.Fatal("target timezone was not written")
 	}
+	// A second repair with an old scan must not overwrite the new dates.
+	stale := analyzeMetadata(file, m)
+	if err := repairFileWithRunner(session, &stale, "20260906_120001", time.Now()); err == nil || !strings.Contains(err.Error(), "扫描后") {
+		t.Fatalf("expected stale scan refusal, got %v", err)
+	}
 	// A failed read-back must restore the actual pre-write sidecar.
 	if err := os.WriteFile(file, original, 0600); err != nil {
 		t.Fatal(err)
 	}
-	if err := repairFileWithRunner(failedXMPReader{writer: session}, &r, "20260906_120001", time.Now()); err == nil {
-		t.Fatal("expected read-back failure")
+	if err := repairFileWithRunner(&failedXMPReader{writer: session}, &stale, "20260906_120001", time.Now()); err == nil || !strings.Contains(err.Error(), "simulated read-back failure") {
+		t.Fatalf("expected read-back failure, got %v", err)
 	}
 	restored, err := os.ReadFile(file)
 	if err != nil || string(restored) != string(original) {
@@ -478,13 +506,17 @@ func checkXMPRepair(t *testing.T, tool, file string) {
 	}
 }
 
-type failedXMPReader struct{ writer exifToolCommandRunner }
+type failedXMPReader struct {
+	writer  exifToolCommandRunner
+	written bool
+}
 
-func (r failedXMPReader) RunFiles(dir string, names []string, args ...string) ([]byte, string, error) {
-	if len(args) > 0 && args[0] == "-overwrite_original_in_place" {
-		return r.writer.RunFiles(dir, names, args...)
+func (r *failedXMPReader) RunFiles(dir string, names []string, args ...string) ([]byte, string, error) {
+	if r.written {
+		return nil, "", errors.New("simulated read-back failure")
 	}
-	return nil, "", errors.New("simulated read-back failure")
+	r.written = len(args) > 0 && args[0] == "-overwrite_original_in_place"
+	return r.writer.RunFiles(dir, names, args...)
 }
 
 func TestRealXMPSamples(t *testing.T) {

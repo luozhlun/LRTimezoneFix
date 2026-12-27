@@ -59,6 +59,7 @@ const (
 	stateMarkerMaintenance
 	stateAmbiguous
 	stateUnreadable
+	stateRepairFailed
 )
 
 func (s analysisState) Label() string {
@@ -66,13 +67,15 @@ func (s analysisState) Label() string {
 	case stateConsistent:
 		return "时间一致"
 	case stateInitialResidue:
-		return "时区异常候选"
+		return "待修复"
 	case stateMarkerMaintenance:
 		return "摘要维护"
 	case stateAmbiguous:
-		return "跳过：情况含糊"
+		return "需人工检查"
 	case stateUnreadable:
 		return "读取失败"
+	case stateRepairFailed:
+		return "修复失败"
 	default:
 		return "未知"
 	}
@@ -101,7 +104,7 @@ type parsedDate struct {
 	RawOffset string
 }
 
-var datePattern = regexp.MustCompile(`^(\d{4}):(\d{2}):(\d{2})[ T](\d{2}):(\d{2}):(\d{2})(\.\d+)?(?:([+-]\d{2}:\d{2}|Z))?`)
+var datePattern = regexp.MustCompile(`^(\d{4}:\d{2}:\d{2})[ T](\d{2}:\d{2}:\d{2})(\.\d+)?(Z|[+-]\d{2}:\d{2})?$`)
 var offsetPattern = regexp.MustCompile(`^([+-])(\d{2}):(\d{2})$`)
 
 func findExifTool() (string, error) {
@@ -130,6 +133,30 @@ func readMetadataWithRunner(runner exifToolCommandRunner, file string) (metadata
 		return metadata{}, errors.New("ExifTool 没有返回该文件的记录")
 	}
 	return value, nil
+}
+
+// GUI and CLI use the same per-file error handling and classification.
+func scanFiles(ctx context.Context, exifTool string, files []string, reading, analyzing func(int, int)) ([]analysisResult, error) {
+	rows, failures, err := readMetadataBatchWithProgressContext(ctx, exifTool, files, reading)
+	if err != nil {
+		return nil, err
+	}
+	results := make([]analysisResult, len(files))
+	analyzing(0, len(files))
+	for i, file := range files {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if failure := failures[file]; failure != nil {
+			results[i] = analysisResult{File: file, State: stateUnreadable, Reason: failure.Error()}
+		} else {
+			results[i] = analyzePhotoMetadata(file, rows[file])
+		}
+		if (i+1)%100 == 0 || i+1 == len(files) {
+			analyzing(i+1, len(files))
+		}
+	}
+	return results, ctx.Err()
 }
 
 func readMetadataBatch(exifTool string, files []string) (map[string]metadata, map[string]error) {
@@ -233,36 +260,39 @@ func readMetadataBatchWithArguments(ctx context.Context, files []string, progres
 			for _, file := range batch {
 				names = append(names, filepath.Base(file))
 			}
-			stdout, stderr, err := runner.RunFiles(dir, names, args...)
+			stdout, stderr, runErr := runner.RunFiles(dir, names, args...)
 			if cancelErr := ctx.Err(); cancelErr != nil {
 				return results, failures, cancelErr
 			}
-			if err != nil {
-				for _, file := range batch {
-					failures[file] = fmt.Errorf("ExifTool 读取失败：%v；%s", err, strings.TrimSpace(stderr))
-				}
-				done += len(batch)
-				if progress != nil {
-					progress(done, len(files))
-				}
-				continue
-			}
-
+			// ExifTool can return usable records AND a nonzero status in the
+			// same batch. Report that status only for files without a record.
 			var rows []map[string]any
-			if err := json.Unmarshal(stdout, &rows); err != nil {
-				for _, file := range batch {
-					failures[file] = fmt.Errorf("无法解析 ExifTool JSON：%w", err)
+			parseErr := json.Unmarshal(stdout, &rows)
+			if parseErr == nil {
+				for _, row := range rows {
+					file := filepath.Join(dir, filepath.Base(getString(row, "SourceFile")))
+					kind := getString(row, "File:FileType")
+					if problem := getString(row, "ExifTool:Error"); problem != "" {
+						failures[file] = errors.New(problem)
+					} else if (isXMP(file) && kind != "XMP") || (!isXMP(file) && kind != "JPEG") {
+						failures[file] = fmt.Errorf("文件内容与扩展名不符，检测到的格式为 %s", firstNonEmpty(kind, "未知"))
+					} else {
+						results[file] = decodeMetadata(row)
+					}
 				}
-				done += len(batch)
-				if progress != nil {
-					progress(done, len(files))
-				}
-				continue
 			}
-			for _, row := range rows {
-				name := filepath.Base(getString(row, "SourceFile"))
-				full := filepath.Join(dir, name)
-				results[full] = decodeMetadata(row)
+			for _, file := range batch {
+				if _, ok := results[file]; ok || failures[file] != nil {
+					continue
+				}
+				switch {
+				case runErr != nil:
+					failures[file] = fmt.Errorf("ExifTool 读取失败：%w %s", runErr, strings.TrimSpace(stderr))
+				case parseErr != nil:
+					failures[file] = fmt.Errorf("无法解析 ExifTool JSON：%w", parseErr)
+				default:
+					failures[file] = errors.New("ExifTool 没有返回该文件的记录")
+				}
 			}
 			done += len(batch)
 			if progress != nil {
@@ -277,7 +307,7 @@ func metadataReadArguments(includeImageHash bool) []string {
 	args := []string{
 		"-j", "-G1", "-s", "-n", "-a",
 		"-api", "RequestAll=3",
-		"-File:FileType",
+		"-Error", "-File:FileType",
 		"-XMP-exif:DateTimeOriginal",
 		"-ExifIFD:DateTimeOriginal",
 		"-ExifIFD:CreateDate",
@@ -333,8 +363,8 @@ func runExifToolForFiles(exifTool, dir string, names []string, args ...string) (
 	content.WriteString("--\n")
 	for _, name := range names {
 		// ExifTool argfiles use one argument per line. Newlines are not valid in
-		// Windows filenames, so no additional escaping is necessary here.
-		content.WriteString(name)
+		// Windows filenames. Prefix names so '#' cannot start a comment.
+		content.WriteString("." + string(filepath.Separator) + name)
 		content.WriteByte('\n')
 	}
 	if _, err := argFile.WriteString(content.String()); err != nil {
@@ -469,32 +499,26 @@ func combineSubSec(main, subSec, offset string) string {
 }
 
 func parseExifDate(value string) (parsedDate, error) {
-	match := datePattern.FindStringSubmatch(strings.TrimSpace(value))
-	if match == nil {
+	parts := datePattern.FindStringSubmatch(strings.TrimSpace(value))
+	if parts == nil {
 		return parsedDate{}, fmt.Errorf("无法解析日期 %q", value)
 	}
-	parts := make([]int, 6)
-	for i := 0; i < 6; i++ {
-		parsed, err := strconv.Atoi(match[i+1])
-		if err != nil {
+	// Keep the original fraction for writes. Parse the wall clock without its
+	// offset so differences remain local, including across a date boundary.
+	local := parts[1] + " " + parts[2] + parts[3]
+	t, err := time.Parse("2006:01:02 15:04:05", local)
+	if err != nil || t.Year() == 0 {
+		return parsedDate{}, fmt.Errorf("无效日期 %q", value)
+	}
+	if parts[4] != "" {
+		if _, err := parseOffset(parts[4]); err != nil {
 			return parsedDate{}, err
 		}
-		parts[i] = parsed
 	}
-	nanosecond := 0
-	fraction := match[7]
-	if fraction != "" {
-		digits := strings.TrimPrefix(fraction, ".")
-		if len(digits) > 9 {
-			digits = digits[:9]
-		}
-		padded := digits + strings.Repeat("0", 9-len(digits))
-		nanosecond, _ = strconv.Atoi(padded)
-	}
-	t := time.Date(parts[0], time.Month(parts[1]), parts[2], parts[3], parts[4], parts[5], nanosecond, time.UTC)
-	local := fmt.Sprintf("%04d:%02d:%02d %02d:%02d:%02d%s", parts[0], parts[1], parts[2], parts[3], parts[4], parts[5], fraction)
-	return parsedDate{Time: t, Local: local, Fraction: fraction, RawOffset: match[8]}, nil
+	return parsedDate{Time: t, Local: local, Fraction: parts[3], RawOffset: parts[4]}, nil
 }
+
+const maxOffsetMinutes = 14 * 60
 
 func parseOffset(value string) (int, error) {
 	if strings.TrimSpace(value) == "Z" {
@@ -506,10 +530,10 @@ func parseOffset(value string) (int, error) {
 	}
 	hours, _ := strconv.Atoi(match[2])
 	minutes, _ := strconv.Atoi(match[3])
-	if hours > 14 || minutes > 59 {
+	total := hours*60 + minutes
+	if total > maxOffsetMinutes || minutes > 59 {
 		return 0, fmt.Errorf("无效时区 %q", value)
 	}
-	total := hours*60 + minutes
 	if match[1] == "-" {
 		total = -total
 	}
@@ -557,6 +581,11 @@ func analyzeMetadataWithTargetOffset(file string, m metadata, targetOffset strin
 	// Lightroom exports represent the same subsecond as .809 in one field and
 	// .81 in another, which is a harmless 1 ms formatting/rounding difference.
 	// Preserve the more precise DateTimeOriginal value only for the write target.
+	if m.DateTimeOriginal == "" || m.CreateDate == "" {
+		base.State = stateAmbiguous
+		base.Reason = "缺少有效的拍摄时间或创建时间，无法计算时差"
+		return base
+	}
 	dtoClock, err := parseExifDate(m.DateTimeOriginal)
 	if err != nil {
 		base.State = stateAmbiguous
@@ -576,6 +605,15 @@ func analyzeMetadataWithTargetOffset(file string, m metadata, targetOffset strin
 		return base
 	}
 	if targetOffset != "" {
+		for _, offset := range []string{targetOffset, m.OffsetTimeOriginal, m.OffsetTimeDigitized} {
+			if offset == "" {
+				continue
+			}
+			if _, err := parseOffset(offset); err != nil {
+				base.State, base.Reason = stateAmbiguous, err.Error()
+				return base
+			}
+		}
 		wallDelta := dtoClock.Time.Sub(createClock.Time)
 		if wallDelta%time.Minute != 0 || wallDelta > 14*time.Hour || wallDelta < -14*time.Hour {
 			base.State = stateAmbiguous
@@ -609,7 +647,7 @@ func analyzeMetadataWithTargetOffset(file string, m metadata, targetOffset strin
 	createOffset, err := parseOffset(m.OffsetTimeDigitized)
 	if err != nil {
 		base.State = stateAmbiguous
-		base.Reason = err.Error()
+		base.Reason = "创建时间缺少有效的时区偏移，无法确定原 UTC 时刻"
 		return base
 	}
 
@@ -626,7 +664,7 @@ func analyzeMetadataWithTargetOffset(file string, m metadata, targetOffset strin
 	missingUTCOriginal := strings.TrimSpace(m.OffsetTimeOriginal) == "" && createOffset == 0 && deltaMinutes != 0
 	if originalOffsetErr != nil && !missingUTCOriginal {
 		base.State = stateAmbiguous
-		base.Reason = originalOffsetErr.Error()
+		base.Reason = "拍摄时间缺少有效的时区偏移，现有信息不足以推断"
 		return base
 	}
 	digestMismatch := m.IPTCDigest != "" && m.CurrentIPTCDigest != "" && !strings.EqualFold(m.IPTCDigest, m.CurrentIPTCDigest)
@@ -656,7 +694,7 @@ func analyzeMetadataWithTargetOffset(file string, m metadata, targetOffset strin
 
 	if originalOffset == createOffset && deltaMinutes != 0 {
 		targetOffset := createOffset + deltaMinutes
-		if abs(deltaMinutes) > 14*60 || targetOffset < -14*60 || targetOffset > 14*60 {
+		if abs(deltaMinutes) > maxOffsetMinutes || abs(targetOffset) > maxOffsetMinutes {
 			base.State = stateAmbiguous
 			base.Reason = "推断出的时区超出合理范围"
 			return base

@@ -40,7 +40,7 @@ func TestGPSTimezoneReferenceWarnsWithinDayOfTransition(t *testing.T) {
 	m.GPSDateTime = "2025:03:29 12:00:00Z"
 
 	ref := buildGPSTimezoneReference(m, analyzeMetadata("paris.jpg", m))
-	if !ref.NeedsManualReview || !strings.Contains(ref.Warning, "不足 24 小时") || !strings.Contains(ref.Warning, "+01:00") || !strings.Contains(ref.Warning, "+02:00") {
+	if !ref.NeedsManualReview || !strings.Contains(ref.Warning, "24 小时内") || !strings.Contains(ref.Warning, "+01:00") || !strings.Contains(ref.Warning, "+02:00") {
 		t.Fatalf("expected nearby transition warning: %+v", ref)
 	}
 }
@@ -181,6 +181,10 @@ func TestGPSDoesNotAutomaticallyRepairNearTransitions(t *testing.T) {
 		{"skipped hour", "2025:03:09 02:30:00", ""},
 		{"repeated hour", "2025:11:02 01:30:00", ""},
 		{"GPS UTC near transition", "2025:11:02 01:30:00", "2025:11:02 06:30:00Z"},
+		{"stale GPS during skipped hour", "2025:03:09 02:30:00", "2025:03:20 06:30:00Z"},
+		{"stale GPS during repeated hour", "2025:11:02 01:30:00", "2025:11:06 06:30:00Z"},
+		{"conflicting seasonal offsets", "2025:01:02 12:00:00", "2025:07:02 17:00:00Z"},
+		{"exactly 24 hours after transition", "2025:11:03 01:00:00", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			m := baseTestMetadata()

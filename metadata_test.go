@@ -184,7 +184,7 @@ func TestInconsistentOffsetsAreAmbiguous(t *testing.T) {
 }
 
 func TestAuditMarkerPreservesExistingComment(t *testing.T) {
-	candidate := analysisResult{SourceOffset: "+08:00", TargetOffset: "+09:00", ShiftMinutes: 60}
+	candidate := analyzeMetadata("photo.jpg", baseTestMetadata())
 	marker := buildAuditMarker(candidate, time.Date(2026, 8, 16, 12, 44, 37, 0, time.FixedZone("CST", 8*3600)))
 	if !strings.HasPrefix(marker, auditPrefix) || !strings.Contains(marker, "utc-preserved=yes") {
 		t.Fatalf("bad marker: %s", marker)
@@ -205,5 +205,33 @@ func TestParseExifDate(t *testing.T) {
 	}
 	if parsed.Local != "2025:10:01 13:39:15.650" || parsed.Time.Nanosecond() != 650000000 {
 		t.Fatalf("unexpected parse: %+v", parsed)
+	}
+}
+
+func TestRejectMalformedCaptureDates(t *testing.T) {
+	for _, value := range []string{"2025:02:29 10:00:00", "2025:01:01 24:00:00", "2025:01:01 00:00:00+14:01", "2025:01:01 00:00:00Zjunk"} {
+		if _, err := parseExifDate(value); err == nil {
+			t.Errorf("accepted %q", value)
+		}
+	}
+}
+
+func TestMixedBatchKeepsValidRecords(t *testing.T) {
+	tool, err := findExifTool()
+	if err != nil {
+		t.Skip("ExifTool is required for integration test")
+	}
+	dir := t.TempDir()
+	valid := filepath.Join(dir, "#旅行 01.xmp")
+	wrong := filepath.Join(dir, "sidecar.jpg")
+	missing := filepath.Join(dir, "missing.jpg")
+	for _, path := range []string{valid, wrong} {
+		if err := os.WriteFile(path, []byte(`<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about=""/></rdf:RDF></x:xmpmeta>`), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rows, failures := readMetadataBatch(tool, []string{missing, valid, wrong})
+	if len(rows) != 1 || rows[valid].FileType != "XMP" || len(failures) != 2 || failures[wrong] == nil || failures[missing] == nil {
+		t.Fatalf("got %d records and failures %v", len(rows), failures)
 	}
 }

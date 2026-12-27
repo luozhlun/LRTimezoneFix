@@ -1,0 +1,131 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 660 280" fill="none">
+  <defs>
+    <filter id="shadow" x="-40%" y="-40%" width="180%" height="200%">
+      <feDropShadow dx="0" dy="9" stdDeviation="9" flood-color="#102824" flood-opacity=".16"/>
+      <feDropShadow dx="0" dy="1.5" stdDeviation="1.7" flood-color="#132720" flood-opacity=".12"/>
+    </filter>
+    <filter id="paper" x="0" y="0" width="100%" height="100%">
+      <feTurbulence type="fractalNoise" baseFrequency=".6" numOctaves="3" stitchTiles="stitch"/>
+      <feColorMatrix type="saturate" values="0"/>
+    </filter>
+    <linearGradient id="night" x2=".2" y2="1">
+      <stop stop-color="#122d44"/><stop offset=".54" stop-color="#276273"/><stop offset="1" stop-color="#bbd7bc"/>
+    </linearGradient>
+    <linearGradient id="light" x1=".32" y1="0" x2=".74" y2="1">
+      <stop stop-color="#85e4c5" stop-opacity="0"/><stop offset=".73" stop-color="#81f2be" stop-opacity=".66"/>
+      <stop offset="1" stop-color="#c4efff" stop-opacity=".25"/>
+    </linearGradient>
+    <linearGradient id="evening" x2="0" y2="1">
+      <stop stop-color="#f2ac76"/><stop offset=".58" stop-color="#ffde9a"/><stop offset="1" stop-color="#d89c63"/>
+    </linearGradient>
+    <linearGradient id="dawn" x2=".1" y2="1">
+      <stop stop-color="#a8cdd3"/><stop offset=".38" stop-color="#f8dfbd"/><stop offset=".67" stop-color="#ffbc8c"/>
+      <stop offset="1" stop-color="#ffeaca"/>
+    </linearGradient>
+    <linearGradient id="lake" x2="0" y2="1">
+      <stop stop-color="#8db9b3"/><stop offset=".4" stop-color="#578b94"/><stop offset="1" stop-color="#24495b"/>
+    </linearGradient>
+    <clipPath id="small"><rect width="184" height="137" rx="2"/></clipPath>
+    <clipPath id="wide"><rect width="250" height="170" rx="2"/></clipPath>
+    <g id="pine" fill="currentColor">
+      <path d="M0-45l-4 13 2-1-6 12 4-1-6 11 4-1-8 10L0-5l13 3-7-9 4 1-6-12 4 1-6-12 2 1Z"/><path d="M-1-12H1V4H-1z"/>
+    </g>
+    <g id="cypress" fill="currentColor"><path d="M0 0c-4-1-3.7-11-2-20L0-32c2 8 7 32 0 32Z"/><path d="M-.6-4H.6V4H-.6z"/></g>
+    <path id="bird" d="M0 0q4-1 6 2 1-4 6-5-4 2-5.7 6Q3 0 0 0" fill="#344c52"/>
+    <path id="ticks" d="M0-35v4M17.5-30.3l-2 3.46M30.3-17.5l-3.46 2" stroke="#31534e" stroke-width="1.6" stroke-linecap="round"/>
+  </defs>
+  <!-- The night print -->
+  <g transform="translate(85 86) rotate(-14 92 68)">
+    <rect x="-8" y="-8" width="200" height="153" rx="7" fill="#fffef9" filter="url(#shadow)"/>
+    <g clip-path="url(#small)">
+      <path fill="url(#night)" d="M0 0h184v137H0z"/>
+      <g fill="#fff4cc">
+        <circle cx="25" cy="27" r=".9"/><circle cx="44" cy="12" r=".7"/><circle cx="9" cy="37" r=".6"/>
+        <circle cx="93" cy="17" r="1.2"/><circle cx="65" cy="32" r=".8"/><circle cx="78" cy="26" r=".6"/>
+        <circle cx="35" cy="53" r=".8"/><circle cx="15" cy="12" r="1"/><circle cx="85" cy="9" r=".5"/>
+        <path d="M53 18a10 10 0 1 0 10 15A12 12 0 0 1 53 18" fill="#ffe6b9"/>
+      </g>
+      <path d="M-5 56C29 75 112 37 113-8l37-7c-32 77-127 89-155 71" fill="url(#light)"/>
+      <path d="M12 61C57 59 80 46 106-9L73-7Q61 52 12 61" fill="url(#light)" opacity=".58"/>
+      <path d="M0 87 15 74l9 6 31-16 22 11 23-19 55 24 31 6v33H0Z" fill="#7699a1"/>
+      <path d="M0 72 8 77l22-17 12 13 5-4 25 19 35-20 21 12 60 4v37H0Z" fill="#19394d"/>
+      <path d="m8 77 22-17 12 13 5-4 17 16-17-11-3 5-15-13 4 8-7-4-13 9zm51-11 18 9 23-19 26 14-27-6-12 13-9 3z" fill="#cee1df"/>
+      <path d="M0 93q35-6 70 0t114-4v48H0" fill="#548395"/>
+      <path d="M0 102 71 99l-44 3 33 2-19 2 49 4-80 5Z" fill="#a4c7bb"/>
+      <path d="m0 70 29 19 40 9L0 105ZM0 97l57 22 67 6 63-1v14H0Z" fill="#102f3b"/>
+      <g color="#102f3b">
+        <use href="#pine" transform="translate(12 101) scale(1.1)"/><use href="#pine" transform="translate(29 102) scale(.65)"/>
+        <use href="#pine" transform="translate(44 127) scale(.94)"/><use href="#pine" transform="translate(60 127) scale(.6)"/>
+        <use href="#pine" transform="translate(10 132) scale(1.2)"/><use href="#pine" transform="translate(69 124) scale(.44)"/>
+      </g>
+      <path d="M0 0h184v137H0z" filter="url(#paper)" opacity=".13"/>
+    </g>
+  </g>
+  <!-- The late-afternoon print -->
+  <g transform="translate(386 78) rotate(13 92 68)">
+    <rect x="-8" y="-8" width="200" height="153" rx="7" fill="#fffef9" filter="url(#shadow)"/>
+    <g clip-path="url(#small)">
+      <path fill="url(#evening)" d="M0 0h184v137H0z"/>
+      <circle cx="132" cy="38" r="20" fill="#ffedbb"/>
+      <path d="m81 27 52-2-16 2 41 1-42 1zM150 44l35-4v4zM87 17l67-3-32 3Z" fill="#fff2cf" opacity=".66"/>
+      <path d="M0 60q32 19 69 5t58-4q22 4 59-7v85H0" fill="#d49253"/>
+      <path d="M-2 77q58-4 99-3c27 1 48-13 91-9v73H-2" fill="#f4bd68"/>
+      <path d="M0 62q95 2 148 29l39 13v35H0Z" fill="#ad633e"/>
+      <path d="M0 94Q138 64 188 78v60H0Z" fill="#8d954d"/>
+      <path d="M0 108q116-3 188-31v64H0Z" fill="#e7a34b"/>
+      <path d="m94 138 93-53-43 35 45-21v42Z" fill="#c67a3e"/>
+      <path d="M0 142c73-50 108-44 136-55 9-3 10-5 8-7 8 2 2 6-4 9-23 10-69 13-116 56z" fill="#ffda87"/>
+      <g color="#344c36">
+        <use href="#cypress" transform="translate(168 73) scale(1.23)"/><use href="#cypress" transform="translate(157 75) scale(.8)"/>
+        <use href="#cypress" transform="translate(123 75) scale(.66)"/><use href="#cypress" transform="translate(118 74) scale(.58)"/>
+        <use href="#cypress" transform="translate(103 77) scale(.93)"/>
+      </g>
+      <path d="M129 76V65l7-6 9 6v11Z" fill="#ffe8ab"/><path d="M136 59h9l8 6h-10z" fill="#964731"/>
+      <path d="m136 59 7 6h10v11h-10V66z" fill="#bd6437"/><path d="M133 76v-6h3v6zm7-9h2v2h-2z" fill="#603531"/>
+      <path d="M75 141c25-29 80-21 111-39v40Z" fill="#505e34"/>
+      <g color="#2a4434"><use href="#cypress" transform="translate(155 129) scale(1.38)"/><use href="#cypress" transform="translate(173 127) scale(1.8)"/></g>
+      <path d="M0 0h184v137H0z" filter="url(#paper)" opacity=".14"/>
+    </g>
+  </g>
+  <!-- A print of the mountain at first light -->
+  <g transform="translate(205 43) rotate(-3 125 85)">
+    <rect x="-9" y="-9" width="268" height="188" rx="8" fill="#fffefa" filter="url(#shadow)"/>
+    <g clip-path="url(#wide)">
+      <path fill="url(#dawn)" d="M0 0h250v170H0z"/>
+      <circle cx="174" cy="57" r="27" fill="#ee6342"/>
+      <path fill="#fff1d8" d="M0 45q30-2 56-9l30 1-22 4 25 1-41 4zm147 13 50-1 21 2-49 1zm-17-2 22-2h12zm41 11 52-4 28 1v5zM0 58l55-4 30 1-80 6z" opacity=".82"/>
+      <use href="#bird" transform="translate(63 30) scale(.86)"/><use href="#bird" transform="translate(80 24) scale(.57)"/>
+      <use href="#bird" transform="translate(52 37) scale(.46)"/>
+      <path d="M0 87 29 71l15 3 14-7 10 4 6-1 33 10 34-13 29 12 13-2 25 2 43-11v60H0Z" fill="#ca9981"/>
+      <path d="M-4 104Q60 89 98 53l11-13 10-1 6 2 8-1 7 7q28 30 110 56v27H-4Z" fill="#47718a"/>
+      <path d="m109 40 10-1 6 2 8-1 7 7q30 30 107 55l-60-9-33-16 14 2-31-22 18 19-14-7 12 19-26-31 6 22-15-29z" fill="#efae89"/>
+      <path d="m126 42-8 11-6 18-1-9-16 20 6-14-18 10 17-19-26 22-30 11 53-38 12-14z" fill="#7092a3"/>
+      <path d="m82 68 27-28 10-1 6 2 8-1 8 8 13 13-14-6 5 9-13-12 2 8-7-6-1 12-5-13-6 9 1-9-14 16 6-13-12 9 6-10-17 13 5-7z" fill="#fff4de"/>
+      <path d="m0 86 35-8 10 6 39 7 17 9 25-6 42 1 35-13 38-1 10-4v42H0Z" fill="#456174"/>
+      <path d="M0 81q39 7 59 18t90 5q25 2 56-12l45-7v42H0Z" fill="#264c5a"/>
+      <path d="M0 109h250v65H0z" fill="url(#lake)"/>
+      <path d="M28 109h205l-39 7-28 6-20 10-14 14h-19l-19-15-22-12Z" fill="#a1c1bd" opacity=".54"/>
+      <path d="M140 109h91l-56 3 27 1-42 3 31 2-19 1-13 6h17l-30 6-16 12-15 2 28-19 1-7 14-6Z" fill="#f1c39f" opacity=".8"/>
+      <path d="M32 114h62m31 0h43m-77 6h35m32 0h30m-66 6h33m1 9h33m-94-1h40m-21 9h47m-69 8h15m63-5h36M60 141h32m112-27h13" stroke="#ffe1b2" opacity=".78"/>
+      <g color="#12353e">
+        <path d="M0 83 12 93l18 7 16 13 35 6-26 2-55-4zm0 17 42 29 17 19 33 13 22 13H0zm250-9-34 19-36 3 70 1z" fill="currentColor"/>
+        <use href="#pine" transform="translate(12 105) scale(1.47)"/><use href="#pine" transform="translate(32 116) scale(.99)"/>
+        <use href="#pine" transform="translate(47 117) scale(.6)"/><use href="#pine" transform="translate(58 119) scale(.45)"/>
+        <use href="#pine" transform="translate(228 112) scale(.7)"/><use href="#pine" transform="translate(243 108) scale(1.24)"/>
+      </g>
+      <g color="#0f2d34"><use href="#pine" transform="translate(12 161) scale(1.39)"/><use href="#pine" transform="translate(38 167) scale(1.37)"/>
+        <use href="#pine" transform="translate(58 160) scale(.9)"/><use href="#pine" transform="translate(80 169) scale(.56)"/></g>
+      <path d="M0 0h250v170H0z" filter="url(#paper)" opacity=".16"/>
+    </g>
+  </g>
+  <!-- Analog dial -->
+  <g transform="translate(445 192)">
+    <circle r="49" fill="#fdfcf6" filter="url(#shadow)"/>
+    <circle r="44" fill="#fffdf7" stroke="#194d46" stroke-width="5"/>
+    <circle r="38" stroke="#dfe7de" stroke-width="1.4"/>
+    <use href="#ticks"/><use href="#ticks" transform="rotate(90)"/><use href="#ticks" transform="rotate(180)"/><use href="#ticks" transform="rotate(270)"/>
+    <path d="M-16-10 0 0l17-20" stroke="#173f39" stroke-width="4.5" stroke-linejoin="round" stroke-linecap="round"/>
+    <path d="m-4-7 18 33" stroke="#e76a41" stroke-width="1.8" stroke-linecap="round"/>
+    <circle r="3.8" fill="#e76a41"/><circle r="1.4" fill="#fff"/>
+  </g>
+</svg>

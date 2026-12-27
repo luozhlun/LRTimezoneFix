@@ -31,9 +31,9 @@ const guiProgressInterval = 100 * time.Millisecond
 type GUIApp struct {
 	ctx              context.Context
 	mu               sync.Mutex
-	busy             bool
+	operation        string
 	closed           bool
-	scanCancel       context.CancelFunc
+	cancel           context.CancelFunc
 	sessions         map[string]*guiSession
 	progress         guiProgressGate
 	thumbnailMu      sync.Mutex
@@ -43,6 +43,7 @@ type GUIApp struct {
 type guiSession struct {
 	Root    string
 	Results []analysisResult
+	Backups map[int]string
 }
 
 type AppInfo struct {
@@ -77,6 +78,9 @@ type GUIFileResult struct {
 	TargetLocal    string               `json:"targetLocal"`
 	TargetOffset   string               `json:"targetOffset"`
 	Shift          string               `json:"shift"`
+	UTCBefore      string               `json:"utcBefore,omitempty"`
+	UTCAfter       string               `json:"utcAfter,omitempty"`
+	BackupFolder   string               `json:"backupFolder,omitempty"`
 	GPSReference   GPSTimezoneReference `json:"gpsTimezoneReference"`
 }
 
@@ -86,6 +90,7 @@ type GUISummary struct {
 	Consistent int `json:"consistent"`
 	Ambiguous  int `json:"ambiguous"`
 	Unreadable int `json:"unreadable"`
+	Failed     int `json:"failed"`
 }
 
 type GUIScanReport struct {
@@ -101,18 +106,13 @@ type GUIRepairRequest struct {
 	Indices   []int  `json:"indices"`
 }
 
-type GUIRepairItem struct {
-	Index   int    `json:"index"`
-	Success bool   `json:"success"`
-	Error   string `json:"error"`
-}
-
 type GUIRepairReport struct {
-	Cancelled        bool            `json:"cancelled"`
-	Succeeded        int             `json:"succeeded"`
-	Failed           int             `json:"failed"`
-	BackupFolderName string          `json:"backupFolderName"`
-	Results          []GUIRepairItem `json:"results"`
+	Cancelled bool            `json:"cancelled"`
+	Stopped   bool            `json:"stopped"`
+	Succeeded int             `json:"succeeded"`
+	Failed    int             `json:"failed"`
+	Summary   GUISummary      `json:"summary"`
+	Results   []GUIFileResult `json:"results"`
 }
 
 type GUIProgress struct {
@@ -162,15 +162,20 @@ func (a *GUIApp) startup(ctx context.Context) {
 func runGUI() error {
 	app := newGUIApp()
 	return wails.Run(&wailsoptions.App{
-		Title:                    appName,
-		Width:                    1240,
-		Height:                   820,
-		MinWidth:                 980,
-		MinHeight:                680,
-		BackgroundColour:         &wailsoptions.RGBA{R: 242, G: 246, B: 250, A: 255},
-		AssetServer:              &assetserver.Options{Assets: frontendAssets},
-		OnStartup:                app.startup,
-		OnShutdown:               app.shutdown,
+		Title:            appName,
+		Width:            1240,
+		Height:           820,
+		MinWidth:         980,
+		MinHeight:        680,
+		BackgroundColour: &wailsoptions.RGBA{R: 247, G: 248, B: 246, A: 255},
+		AssetServer:      &assetserver.Options{Assets: frontendAssets},
+		OnStartup:        app.startup,
+		OnShutdown:       app.shutdown,
+		OnBeforeClose: func(context.Context) bool {
+			// Never let window close interrupt a write or the recovery step.
+			return app.StopRepair()
+		},
+		DragAndDrop:              &wailsoptions.DragAndDrop{EnableFileDrop: true},
 		Bind:                     []interface{}{app},
 		CSSDragProperty:          "--wails-draggable",
 		CSSDragValue:             "drag",
@@ -199,8 +204,8 @@ func (a *GUIApp) GetAppInfo() AppInfo {
 
 func (a *GUIApp) shutdown(context.Context) {
 	a.mu.Lock()
-	cancel := a.scanCancel
-	a.scanCancel = nil
+	cancel := a.cancel
+	a.cancel = nil
 	a.sessions = nil
 	a.closed = true
 	a.mu.Unlock()
@@ -257,8 +262,25 @@ func (a *GUIApp) RevealFile(sessionID string, index int) error {
 	if err != nil {
 		return err
 	}
+	return revealInExplorer(file)
+}
+
+func (a *GUIApp) RevealBackup(sessionID string, index int) error {
+	a.mu.Lock()
+	var path string
+	if session := a.sessions[sessionID]; session != nil {
+		path = session.Backups[index]
+	}
+	a.mu.Unlock()
+	if path == "" {
+		return errors.New("当前扫描中没有找到该文件的备份")
+	}
+	return revealInExplorer(path)
+}
+
+func revealInExplorer(file string) error {
 	if _, err := os.Stat(file); err != nil {
-		return fmt.Errorf("照片不存在或无法访问：%w", err)
+		return fmt.Errorf("文件不存在或无法访问：%w", err)
 	}
 	cmd := exec.Command("explorer.exe", "/select,"+file)
 	if err := cmd.Start(); err != nil {
@@ -343,7 +365,7 @@ func (a *GUIApp) ChooseFiles() (GUISelection, error) {
 }
 
 func (a *GUIApp) Scan(selection GUISelection) (GUIScanReport, error) {
-	scanCtx, err := a.beginScanOperation()
+	scanCtx, err := a.beginOperation("scan")
 	if err != nil {
 		return GUIScanReport{}, err
 	}
@@ -353,7 +375,7 @@ func (a *GUIApp) Scan(selection GUISelection) (GUIScanReport, error) {
 	if err != nil {
 		return GUIScanReport{}, err
 	}
-	if selection.Mode == "folder" {
+	if selection.Mode != "files" {
 		a.emitProgress("scan", 0, 0, "正在递归查找 JPG/JPEG/XMP……")
 	}
 	files, root, err := resolveGUISelectionContext(scanCtx, selection, func(visited, found int) {
@@ -361,7 +383,7 @@ func (a *GUIApp) Scan(selection GUISelection) (GUIScanReport, error) {
 	})
 	if err != nil {
 		if errors.Is(err, context.Canceled) {
-			return GUIScanReport{}, errors.New("扫描已终止；未修改任何文件")
+			return GUIScanReport{}, errors.New("扫描已停止，未修改任何文件")
 		}
 		return GUIScanReport{}, err
 	}
@@ -369,54 +391,35 @@ func (a *GUIApp) Scan(selection GUISelection) (GUIScanReport, error) {
 		return GUIScanReport{}, errors.New("所选范围内没有找到 JPG/JPEG/XMP 文件")
 	}
 
-	progressTotal := len(files)
-	a.emitProgress("scan", 0, progressTotal, fmt.Sprintf("正在读取 %d 个文件的元数据", len(files)))
-	allMetadata, readErrors, err := readMetadataBatchWithProgressContext(scanCtx, exifTool, files, func(done, total int) {
-		a.emitProgress("scan", done, progressTotal, fmt.Sprintf("已读取 %d / %d", done, total))
+	a.emitProgress("scan", 0, len(files), fmt.Sprintf("正在读取 %d 个文件的元数据", len(files)))
+	results, err := scanFiles(scanCtx, exifTool, files, func(done, total int) {
+		a.emitProgress("scan", done, total, fmt.Sprintf("已读取 %d / %d", done, total))
+	}, func(done, total int) {
+		a.emitProgress("analyze", done, total, fmt.Sprintf("已分析 %d / %d", done, total))
 	})
 	if err != nil {
 		if errors.Is(err, context.Canceled) {
-			return GUIScanReport{}, errors.New("扫描已终止；未修改任何文件")
+			return GUIScanReport{}, errors.New("扫描已停止，未修改任何文件")
 		}
 		return GUIScanReport{}, err
 	}
 
-	a.emitProgress("analyze", 0, 0, fmt.Sprintf("读取完成，正在分析 %d 个文件的时区信息", len(files)))
-	results := make([]analysisResult, 0, len(files))
-	for _, file := range files {
-		if scanCtx.Err() != nil {
-			return GUIScanReport{}, errors.New("扫描已终止；未修改任何文件")
-		}
-		meta, ok := allMetadata[file]
-		readErr := readErrors[file]
-		if !ok && readErr == nil {
-			readErr = errors.New("ExifTool 没有返回该文件的记录")
-		}
-		if readErr != nil {
-			results = append(results, analysisResult{File: file, State: stateUnreadable, Reason: readErr.Error()})
-		} else {
-			results = append(results, analyzePhotoMetadata(file, meta))
-		}
-	}
-	if scanCtx.Err() != nil {
-		return GUIScanReport{}, errors.New("扫描已终止；未修改任何文件")
-	}
-
 	sessionID := fmt.Sprintf("%d", time.Now().UnixNano())
-	a.mu.Lock()
-	if a.closed {
-		a.mu.Unlock()
-		return GUIScanReport{}, errors.New("扫描已终止；未修改任何文件")
-	}
-	a.sessions = map[string]*guiSession{sessionID: {Root: root, Results: results}}
-	a.mu.Unlock()
 	report := buildGUIScanReport(sessionID, root, exifTool, results)
-	a.emitProgress("scan", progressTotal, progressTotal, "扫描完成")
+	a.mu.Lock()
+	if a.closed || scanCtx.Err() != nil {
+		a.mu.Unlock()
+		return GUIScanReport{}, errors.New("扫描已停止，未修改任何文件")
+	}
+	a.sessions = map[string]*guiSession{sessionID: {Root: root, Results: results, Backups: make(map[int]string)}}
+	a.mu.Unlock()
+	a.emitProgress("analyze", len(files), len(files), "分析完成")
 	return report, nil
 }
 
 func (a *GUIApp) Repair(request GUIRepairRequest) (GUIRepairReport, error) {
-	if err := a.beginOperation(); err != nil {
+	ctx, err := a.beginOperation("repair")
+	if err != nil {
 		return GUIRepairReport{}, err
 	}
 	defer a.endOperation()
@@ -435,7 +438,7 @@ func (a *GUIApp) Repair(request GUIRepairRequest) (GUIRepairReport, error) {
 	answer, err := wailsruntime.MessageDialog(a.ctx, wailsruntime.MessageDialogOptions{
 		Type:          wailsruntime.QuestionDialog,
 		Title:         "确认修复时区",
-		Message:       fmt.Sprintf("将修复选中的 %d 个文件。\n\n每个原文件都会先备份，写后验证时间字段（JPG 另验证图像数据）。\nXMP 修复后请在 Lightroom 中执行“从文件读取元数据”。是否继续？", len(indices)),
+		Message:       repairConfirmation(session.Results, indices),
 		DefaultButton: "No",
 		CancelButton:  "No",
 	})
@@ -452,84 +455,113 @@ func (a *GUIApp) Repair(request GUIRepairRequest) (GUIRepairReport, error) {
 	}
 	batchTime := time.Now()
 	stamp := batchTime.Format("20060102_150405")
-	report := GUIRepairReport{BackupFolderName: backupPrefix + stamp}
+	report := GUIRepairReport{Results: make([]GUIFileResult, 0, len(indices))}
 	reader := exifToolCommandRunner(directExifToolRunner{exifTool: exifTool})
 	if persistent, sessionErr := newExifToolSession(exifTool); sessionErr == nil {
 		reader = persistent
 		defer persistent.Close()
 	}
 	for position, index := range indices {
-		candidate := &session.Results[index]
-		a.emitProgress("repair", position, len(indices), "正在修复 "+filepath.Base(candidate.File))
-		item := GUIRepairItem{Index: index}
-		if err := repairFileWithRunner(reader, candidate, stamp, batchTime); err != nil {
-			item.Error = err.Error()
-			report.Failed++
-		} else {
-			item.Success = true
-			report.Succeeded++
-			candidate.State = stateConsistent
-			candidate.Reason = "已由 LRTimezoneFix 修复并通过验证"
+		if ctx.Err() != nil {
+			report.Stopped = true
+			break
 		}
+		candidate := session.Results[index]
+		a.emitProgress("repair", position, len(indices), filepath.Base(candidate.File))
+		var backup string
+		var updated analysisResult
+		if err := repairFileWithRunner(reader, &candidate, stamp, batchTime); err != nil {
+			report.Failed++
+			updated = analysisResult{File: candidate.File, State: stateRepairFailed, Reason: err.Error()}
+		} else {
+			report.Succeeded++
+			backup = backupPrefix + stamp
+			// Reuse the verified read-back. Unselected files keep their scan
+			// results and the user's selection does not need to be rebuilt.
+			updated = analyzePhotoMetadata(candidate.File, candidate.Meta)
+			updated.Reason = "已修复并通过写后验证"
+		}
+		a.mu.Lock()
+		session.Results[index] = updated
+		if backup != "" {
+			session.Backups[index] = filepath.Join(filepath.Dir(candidate.File), backup, filepath.Base(candidate.File))
+		}
+		a.mu.Unlock()
+		item := guiFileResult(index, session.Root, updated)
+		item.BackupFolder = backup
 		report.Results = append(report.Results, item)
-		a.emitProgress("repair", position+1, len(indices), fmt.Sprintf("已处理 %d / %d", position+1, len(indices)))
+		a.emitProgress("repair", position+1, len(indices), filepath.Base(candidate.File))
 	}
-	a.emitProgress("repair", len(indices), len(indices), "修复完成")
+	report.Summary = summarize(session.Results)
 	return report, nil
 }
 
-func (a *GUIApp) beginOperation() error {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	if a.closed {
-		return errors.New("应用已经关闭")
+func repairConfirmation(results []analysisResult, indices []int) string {
+	var xmp, changed, unknown int
+	for _, index := range indices {
+		r := results[index]
+		if isXMP(r.File) {
+			xmp++
+		}
+		switch r.utcPreserved() {
+		case "no":
+			changed++
+		case "unknown":
+			unknown++
+		}
 	}
-	if a.busy {
-		return errors.New("另一个操作正在进行，请稍候")
+	msg := fmt.Sprintf("确认修复 %d 个文件？（JPG %d 个，XMP %d 个）", len(indices), len(indices)-xmp, xmp)
+	if changed > 0 {
+		msg += fmt.Sprintf("\n其中 %d 个文件的 UTC 时刻会改变。", changed)
 	}
-	a.busy = true
-	return nil
+	if unknown > 0 {
+		msg += fmt.Sprintf("\n其中 %d 个文件无法确定原 UTC 时刻。", unknown)
+	}
+	msg += "\n\n每个文件都会先在原目录备份，写入后逐一验证。"
+	if xmp > 0 {
+		msg += "\n请先将 Lightroom 中的编辑保存到 XMP，修复后再从文件读取元数据。"
+	}
+	return msg
 }
 
-func (a *GUIApp) beginScanOperation() (context.Context, error) {
+func (a *GUIApp) beginOperation(kind string) (context.Context, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if a.closed {
 		return nil, errors.New("应用已经关闭")
 	}
-	if a.busy {
+	if a.operation != "" {
 		return nil, errors.New("另一个操作正在进行，请稍候")
 	}
-	baseCtx := a.ctx
-	if baseCtx == nil {
-		baseCtx = context.Background()
+	base := a.ctx
+	if base == nil {
+		base = context.Background()
 	}
-	ctx, cancel := context.WithCancel(baseCtx)
-	a.busy = true
-	a.scanCancel = cancel
+	ctx, cancel := context.WithCancel(base)
+	a.operation, a.cancel = kind, cancel
 	return ctx, nil
 }
 
-func (a *GUIApp) CancelScan() bool {
+func (a *GUIApp) cancelOperation(kind string) bool {
 	a.mu.Lock()
-	cancel := a.scanCancel
-	a.mu.Unlock()
-	if cancel == nil {
+	defer a.mu.Unlock()
+	if a.operation != kind || a.cancel == nil {
 		return false
 	}
-	cancel()
+	a.cancel()
 	return true
 }
 
+func (a *GUIApp) CancelScan() bool { return a.cancelOperation("scan") }
+func (a *GUIApp) StopRepair() bool { return a.cancelOperation("repair") }
+
 func (a *GUIApp) endOperation() {
 	a.mu.Lock()
-	cancel := a.scanCancel
-	a.scanCancel = nil
-	a.busy = false
-	a.mu.Unlock()
-	if cancel != nil {
-		cancel()
+	defer a.mu.Unlock()
+	if a.cancel != nil {
+		a.cancel()
 	}
+	a.operation, a.cancel = "", nil
 }
 
 func (a *GUIApp) emitProgress(phase string, done, total int, message string) {
@@ -564,8 +596,8 @@ func resolveGUISelectionContext(ctx context.Context, selection GUISelection, pro
 		}
 		files, err := findSupportedFilesWithContext(ctx, root, progress)
 		return files, filepath.Clean(root), err
-	case "files":
-		files, err := normalizeFileSelection(selection.Files)
+	case "files", "drop":
+		files, err := collectPaths(ctx, selection.Files, selection.Mode == "drop", progress)
 		if err != nil {
 			return nil, "", err
 		}
@@ -576,26 +608,47 @@ func resolveGUISelectionContext(ctx context.Context, selection GUISelection, pro
 }
 
 func normalizeFileSelection(input []string) ([]string, error) {
+	return collectPaths(context.Background(), input, false, nil)
+}
+
+func collectPaths(ctx context.Context, input []string, dropped bool, progress func(int, int)) ([]string, error) {
 	seen := make(map[string]bool)
 	files := make([]string, 0, len(input))
+	add := func(file string) {
+		key := strings.ToLower(file)
+		if !seen[key] {
+			seen[key] = true
+			files = append(files, file)
+		}
+	}
 	for _, value := range input {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		abs, err := filepath.Abs(value)
 		if err != nil {
 			return nil, fmt.Errorf("无效文件路径 %q：%w", value, err)
 		}
-		abs = filepath.Clean(abs)
-		ext := strings.ToLower(filepath.Ext(abs))
-		if ext != ".jpg" && ext != ".jpeg" && ext != ".xmp" {
-			return nil, fmt.Errorf("不是 JPG/JPEG/XMP 文件：%s", abs)
-		}
 		info, err := os.Stat(abs)
-		if err != nil || info.IsDir() {
-			return nil, fmt.Errorf("文件不存在或无法访问：%s", abs)
+		if err != nil {
+			return nil, fmt.Errorf("无法访问 %s：%w", abs, err)
 		}
-		key := strings.ToLower(abs)
-		if !seen[key] {
-			seen[key] = true
-			files = append(files, abs)
+		if dropped && info.IsDir() {
+			group, err := findSupportedFilesWithContext(ctx, abs, progress)
+			if err != nil {
+				return nil, err
+			}
+			for _, file := range group {
+				add(file)
+			}
+		} else if !info.IsDir() && isBackupDirectory(filepath.Base(filepath.Dir(abs))) {
+			if !dropped {
+				return nil, fmt.Errorf("备份文件不参与修复，请选择原文件：%s", abs)
+			}
+		} else if !info.IsDir() && supportedFile(abs) {
+			add(abs)
+		} else if !dropped {
+			return nil, fmt.Errorf("不是 JPG/JPEG/XMP 文件：%s", abs)
 		}
 	}
 	sort.Strings(files)
@@ -612,7 +665,7 @@ func commonParent(files []string) string {
 		for !sameOrChildPath(common, dir) {
 			parent := filepath.Dir(common)
 			if parent == common {
-				return filepath.VolumeName(common) + string(filepath.Separator)
+				return ""
 			}
 			common = parent
 		}
@@ -649,45 +702,58 @@ func validateRepairIndices(results []analysisResult, input []int) ([]int, error)
 
 func buildGUIScanReport(sessionID, root, exifTool string, results []analysisResult) GUIScanReport {
 	report := GUIScanReport{
-		SessionID: sessionID,
-		Root:      root,
-		ExifTool:  exifTool,
-		Summary:   GUISummary{Total: len(results)},
-		Files:     make([]GUIFileResult, len(results)),
+		SessionID: sessionID, Root: root, ExifTool: exifTool,
+		Summary: summarize(results), Files: make([]GUIFileResult, len(results)),
 	}
-	for index, result := range results {
-		item := GUIFileResult{
-			FileType:       strings.ToUpper(strings.TrimPrefix(filepath.Ext(result.File), ".")),
-			Index:          index,
-			Path:           result.File,
-			DisplayName:    relativeName(root, result.File),
-			State:          guiStateName(result.State),
-			StateLabel:     result.State.Label(),
-			Repairable:     result.Repairable(),
-			Reason:         result.Reason,
-			DateTime:       firstNonEmpty(result.Meta.SubSecDateTimeOriginal, result.Meta.DateTimeOriginal),
-			CreateDate:     firstNonEmpty(result.Meta.SubSecCreateDate, result.Meta.CreateDate),
-			XMPDateCreated: result.Meta.XMPDateCreated,
-			OriginalOffset: result.Meta.OffsetTimeOriginal,
-			CreateOffset:   result.Meta.OffsetTimeDigitized,
-			TargetLocal:    result.TargetLocal,
-			TargetOffset:   result.TargetOffset,
-			Shift:          formatSignedMinutes(result.ShiftMinutes),
-			GPSReference:   result.GPSReference,
-		}
-		report.Files[index] = item
-		switch result.State {
-		case stateInitialResidue, stateMarkerMaintenance:
-			report.Summary.Candidates++
-		case stateConsistent:
-			report.Summary.Consistent++
-		case stateAmbiguous:
-			report.Summary.Ambiguous++
-		case stateUnreadable:
-			report.Summary.Unreadable++
-		}
+	for i := range results {
+		report.Files[i] = guiFileResult(i, root, results[i])
 	}
 	return report
+}
+
+func guiFileResult(index int, root string, result analysisResult) GUIFileResult {
+	item := GUIFileResult{
+		FileType:       strings.ToUpper(strings.TrimPrefix(filepath.Ext(result.File), ".")),
+		Index:          index,
+		Path:           result.File,
+		DisplayName:    relativeName(root, result.File),
+		State:          guiStateName(result.State),
+		StateLabel:     result.State.Label(),
+		Repairable:     result.Repairable(),
+		Reason:         result.Reason,
+		DateTime:       firstNonEmpty(result.Meta.SubSecDateTimeOriginal, result.Meta.DateTimeOriginal),
+		CreateDate:     firstNonEmpty(result.Meta.SubSecCreateDate, result.Meta.CreateDate),
+		XMPDateCreated: result.Meta.XMPDateCreated,
+		OriginalOffset: result.Meta.OffsetTimeOriginal,
+		CreateOffset:   result.Meta.OffsetTimeDigitized,
+		TargetLocal:    result.TargetLocal,
+		TargetOffset:   result.TargetOffset,
+		Shift:          formatSignedMinutes(result.ShiftMinutes),
+		GPSReference:   result.GPSReference,
+	}
+	if result.Repairable() {
+		item.UTCBefore, item.UTCAfter = result.utcTimes()
+	}
+	return item
+}
+
+func summarize(results []analysisResult) GUISummary {
+	summary := GUISummary{Total: len(results)}
+	for i := range results {
+		switch results[i].State {
+		case stateInitialResidue, stateMarkerMaintenance:
+			summary.Candidates++
+		case stateConsistent:
+			summary.Consistent++
+		case stateAmbiguous:
+			summary.Ambiguous++
+		case stateUnreadable:
+			summary.Unreadable++
+		case stateRepairFailed:
+			summary.Failed++
+		}
+	}
+	return summary
 }
 
 func guiStateName(state analysisState) string {
@@ -702,6 +768,8 @@ func guiStateName(state analysisState) string {
 		return "ambiguous"
 	case stateUnreadable:
 		return "unreadable"
+	case stateRepairFailed:
+		return "failed"
 	default:
 		return "unknown"
 	}

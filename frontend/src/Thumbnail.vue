@@ -7,11 +7,11 @@ const src = ref('');
 let observer;
 let active = true;
 onMounted(() => {
-  if (props.file.fileType === 'XMP') return;
+  if (props.file.fileType === 'XMP' || ['unreadable', 'failed'].includes(props.file.state)) return;
   observer = new IntersectionObserver(([entry]) => {
     if (!entry.isIntersecting) return;
     observer.disconnect();
-    thumbnail(props.session, props.file.index).then(value => { if (active) src.value = value; });
+    thumbnail(props.session, props.file.index, () => active).then(value => { if (active) src.value = value; });
   });
   observer.observe(host.value);
 });

@@ -16,13 +16,21 @@ func repairFile(exifTool string, candidate *analysisResult, stamp string, repair
 
 func repairFileWithRunner(runner exifToolCommandRunner, candidate *analysisResult, stamp string, repairedAt time.Time) (err error) {
 	file := candidate.File
-	// Scan only needs metadata. Read the full JPEG image hash for selected files.
-	if !isXMP(file) && candidate.Meta.ImageDataHash == "" {
-		before, readErr := readMetadataWithRunner(runner, file)
-		if readErr != nil {
-			return fmt.Errorf("修复前读取失败：%w", readErr)
-		}
-		candidate.Meta.ImageDataHash = before.ImageDataHash
+	// Lightroom may have written new dates, GPS or comments since the scan.
+	// Reuse this read as the pre-write image check for the selected JPEGs.
+	before, err := readMetadataWithRunner(runner, file)
+	if err != nil {
+		return fmt.Errorf("修复前读取失败：%w", err)
+	}
+	scanned := candidate.Meta
+	if scanned.ImageDataHash == "" {
+		scanned.ImageDataHash = before.ImageDataHash
+	}
+	if scanned != before {
+		return fmt.Errorf("扫描后元数据已变化，未写入。请重新扫描")
+	}
+	if !isXMP(file) && before.ImageDataHash == "" {
+		return fmt.Errorf("无法验证 JPEG 图像数据，未写入")
 	}
 	backupDir := filepath.Join(filepath.Dir(file), backupPrefix+stamp)
 	backupPath := filepath.Join(backupDir, filepath.Base(file))
@@ -30,36 +38,30 @@ func repairFileWithRunner(runner exifToolCommandRunner, candidate *analysisResul
 	if err := os.MkdirAll(backupDir, 0o755); err != nil {
 		return fmt.Errorf("无法创建备份目录：%w", err)
 	}
-	if _, statErr := os.Stat(backupPath); statErr == nil {
-		return fmt.Errorf("备份文件已存在，拒绝覆盖：%s", backupPath)
-	} else if !os.IsNotExist(statErr) {
-		return fmt.Errorf("无法检查备份路径：%w", statErr)
-	}
-
 	sourceHash, err := fileSHA256(file)
 	if err != nil {
 		return fmt.Errorf("无法计算原文件 SHA-256：%w", err)
 	}
 	if err := copyFileExact(file, backupPath); err != nil {
+		if os.IsExist(err) {
+			return fmt.Errorf("备份文件已存在，拒绝覆盖：%s", backupPath)
+		}
 		return fmt.Errorf("备份失败：%w", err)
 	}
 	backupHash, err := fileSHA256(backupPath)
 	if err != nil || sourceHash != backupHash {
 		return fmt.Errorf("备份 SHA-256 验证失败")
 	}
-	logEntryWritten := false
 	if err := appendBackupLogEntry(backupDir, file, backupPath, sourceHash, *candidate, repairedAt); err != nil {
 		return fmt.Errorf("无法写入备份日志：%w", err)
 	}
-	logEntryWritten = true
 
-	restoreNeeded := true
 	defer func() {
-		if !restoreNeeded || err == nil {
+		if err == nil {
 			return
 		}
 		status := "FAILED_AND_RESTORED"
-		if restoreErr := copyFileExact(backupPath, file); restoreErr != nil {
+		if restoreErr := copyFile(backupPath, file, os.O_TRUNC); restoreErr != nil {
 			err = fmt.Errorf("%v；自动恢复也失败：%w；请手动使用备份 %s", err, restoreErr, backupPath)
 			status = "FAILED_RESTORE_ERROR"
 		} else {
@@ -67,11 +69,11 @@ func repairFileWithRunner(runner exifToolCommandRunner, candidate *analysisResul
 			if hashErr != nil || restoredHash != sourceHash {
 				err = fmt.Errorf("%v；自动恢复后的 SHA-256 验证失败；请手动使用备份 %s", err, backupPath)
 				status = "FAILED_RESTORE_HASH_ERROR"
+			} else {
+				err = fmt.Errorf("%w。已从备份恢复", err)
 			}
 		}
-		if logEntryWritten {
-			_ = appendBackupLogResult(backupDir, file, status, err.Error(), time.Now())
-		}
+		_ = appendBackupLogResult(backupDir, file, status, err.Error(), time.Now())
 	}()
 
 	marker := buildAuditMarker(*candidate, repairedAt)
@@ -95,6 +97,9 @@ func repairFileWithRunner(runner exifToolCommandRunner, candidate *analysisResul
 			"-XMP-photoshop:DateCreated=" + target,
 		}
 	}
+	if candidate.State == stateMarkerMaintenance {
+		args = []string{"-overwrite_original_in_place", "-P", "-Photoshop:IPTCDigest=new"}
+	}
 	_, stderr, writeErr := runner.RunFiles(filepath.Dir(file), []string{filepath.Base(file)}, args...)
 	if writeErr != nil {
 		return fmt.Errorf("ExifTool 写入失败：%v；%s", writeErr, strings.TrimSpace(stderr))
@@ -104,7 +109,9 @@ func repairFileWithRunner(runner exifToolCommandRunner, candidate *analysisResul
 	if err != nil {
 		return fmt.Errorf("写后读取失败：%w", err)
 	}
-	if err := verifyRepair(*candidate, after, marker); err != nil {
+	plan := *candidate
+	plan.Meta = before
+	if err := verifyRepair(plan, after, marker); err != nil {
 		return err
 	}
 	detail := "元数据、摘要和 JPEG 图像数据验证通过"
@@ -115,7 +122,7 @@ func repairFileWithRunner(runner exifToolCommandRunner, candidate *analysisResul
 		return fmt.Errorf("无法更新备份日志：%w", err)
 	}
 
-	restoreNeeded = false
+	candidate.Meta = after
 	return nil
 }
 
@@ -166,19 +173,29 @@ func appendBackupLogResult(backupDir, sourcePath, status, detail string, at time
 	return closeErr
 }
 
-func buildAuditMarker(candidate analysisResult, repairedAt time.Time) string {
-	utcPreserved := "yes"
-	if candidate.GPSReference.Status == "available" {
-		utcPreserved = "unknown"
-		before, beforeOK := parseGPSDateTime(candidate.Meta.CreateDate + candidate.Meta.OffsetTimeDigitized)
-		after, afterOK := parseGPSDateTime(candidate.TargetLocal + candidate.TargetOffset)
-		if beforeOK && afterOK {
-			utcPreserved = "no"
-			if before.Truncate(time.Second).Equal(after.Truncate(time.Second)) {
-				utcPreserved = "yes"
-			}
+// Compare at the same whole-second precision as Lightroom clock inference.
+func (r analysisResult) utcTimes() (string, string) {
+	format := func(value string) string {
+		if instant, ok := parseGPSDateTime(value); ok {
+			return instant.UTC().Format("2006-01-02 15:04:05")
 		}
+		return ""
 	}
+	return format(r.Meta.CreateDate + r.Meta.OffsetTimeDigitized), format(r.TargetLocal + r.TargetOffset)
+}
+
+func (r analysisResult) utcPreserved() string {
+	before, after := r.utcTimes()
+	if before == "" || after == "" {
+		return "unknown"
+	}
+	if before != after {
+		return "no"
+	}
+	return "yes"
+}
+
+func buildAuditMarker(candidate analysisResult, repairedAt time.Time) string {
 	return fmt.Sprintf(
 		"%s action=%s; from=%s; to=%s; wall-shift=%s; utc-preserved=%s; normalized=DateTimeOriginal,CreateDate; version=%s; repaired-at=%s",
 		auditPrefix,
@@ -186,14 +203,14 @@ func buildAuditMarker(candidate analysisResult, repairedAt time.Time) string {
 		candidate.SourceOffset,
 		candidate.TargetOffset,
 		formatSignedMinutes(candidate.ShiftMinutes),
-		utcPreserved,
+		candidate.utcPreserved(),
 		version,
 		repairedAt.Format("2006-01-02T15:04:05Z07:00"),
 	)
 }
 
 func appendAuditMarker(existing, marker string) string {
-	if strings.Contains(existing, auditPrefix) {
+	if strings.Contains(existing, marker) {
 		return existing
 	}
 	if strings.TrimSpace(existing) == "" {
@@ -215,6 +232,19 @@ func verifyRepair(before analysisResult, after metadata, marker string) error {
 	if isXMP(before.File) {
 		return verifyXMPRepair(before, after)
 	}
+	if after.IPTCDigest == "" || after.CurrentIPTCDigest == "" || !strings.EqualFold(after.IPTCDigest, after.CurrentIPTCDigest) {
+		return fmt.Errorf("验证失败：IPTC 摘要未同步")
+	}
+	if before.Meta.ImageDataHash == "" || after.ImageDataHash != before.Meta.ImageDataHash {
+		return fmt.Errorf("验证失败：JPEG 图像数据发生变化")
+	}
+	if before.State == stateMarkerMaintenance {
+		after.IPTCDigest = before.Meta.IPTCDigest
+		if after != before.Meta {
+			return fmt.Errorf("验证失败：刷新摘要时其他元数据发生变化")
+		}
+		return nil
+	}
 	dto, err := parseExifDate(firstNonEmpty(after.SubSecDateTimeOriginal, after.DateTimeOriginal))
 	if err != nil {
 		return fmt.Errorf("验证失败：%w", err)
@@ -235,24 +265,18 @@ func verifyRepair(before analysisResult, after metadata, marker string) error {
 	}
 	for _, value := range []string{after.XMPDateCreated, after.XMPCreateDate} {
 		date, err := parseExifDate(value)
-		if err != nil || normalizeXMPOffset(date.RawOffset) != before.TargetOffset {
-			return fmt.Errorf("验证失败：XMP 拍摄/创建时间时区未同步")
+		if err != nil || !date.Time.Equal(expected.Time) || normalizeXMPOffset(date.RawOffset) != before.TargetOffset {
+			return fmt.Errorf("验证失败：XMP 拍摄或创建时间未同步")
 		}
 	}
-	for _, value := range []string{after.IPTCTimeCreated, after.IPTCDigitalTime} {
-		date, err := parseExifDate("2000:01:01 " + value)
-		if err != nil || normalizeXMPOffset(date.RawOffset) != before.TargetOffset {
-			return fmt.Errorf("验证失败：IPTC 拍摄/数字化时间时区未同步")
+	for _, value := range []string{after.IPTCDateCreated + " " + after.IPTCTimeCreated, after.IPTCDigitalDate + " " + after.IPTCDigitalTime} {
+		date, err := parseExifDate(value)
+		if err != nil || !date.Time.Equal(expected.Time.Truncate(time.Second)) || normalizeXMPOffset(date.RawOffset) != before.TargetOffset {
+			return fmt.Errorf("验证失败：IPTC 拍摄或数字化时间未同步")
 		}
 	}
-	if after.IPTCDigest == "" || after.CurrentIPTCDigest == "" || !strings.EqualFold(after.IPTCDigest, after.CurrentIPTCDigest) {
-		return fmt.Errorf("验证失败：IPTCDigest 与 CurrentIPTCDigest 不一致")
-	}
-	if !strings.Contains(after.UserComment, marker) && !strings.Contains(after.UserComment, auditPrefix) {
-		return fmt.Errorf("验证失败：没有读回 %s 审计标记", auditPrefix)
-	}
-	if before.Meta.ImageDataHash == "" || after.ImageDataHash == "" || before.Meta.ImageDataHash != after.ImageDataHash {
-		return fmt.Errorf("验证失败：图像数据哈希发生变化")
+	if after.UserComment != appendAuditMarker(before.Meta.UserComment, marker) {
+		return fmt.Errorf("验证失败：原备注或审计标记未完整保留")
 	}
 	if before.Meta.ModifyDate != after.ModifyDate || before.Meta.OffsetTime != after.OffsetTime {
 		return fmt.Errorf("验证失败：不应修改的 ModifyDate/OffsetTime 发生变化")
@@ -267,6 +291,10 @@ func verifyRepair(before analysisResult, after metadata, marker string) error {
 }
 
 func copyFileExact(source, destination string) error {
+	return copyFile(source, destination, os.O_EXCL)
+}
+
+func copyFile(source, destination string, mode int) error {
 	info, err := os.Stat(source)
 	if err != nil {
 		return err
@@ -277,7 +305,7 @@ func copyFileExact(source, destination string) error {
 	}
 	defer in.Close()
 
-	out, err := os.OpenFile(destination, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, info.Mode())
+	out, err := os.OpenFile(destination, os.O_CREATE|os.O_WRONLY|mode, info.Mode())
 	if err != nil {
 		return err
 	}

@@ -13,7 +13,7 @@ import (
 
 const (
 	appName       = "LRTimezoneFix"
-	version       = "2.2.1"
+	version       = "3.0.0"
 	backupPrefix  = "ExifTool_Backup_"
 	auditPrefix   = "LRTimezoneFix/1;"
 	defaultMarker = "timezone-normalize"
@@ -96,28 +96,14 @@ func run(opts options) error {
 	}
 
 	fmt.Printf("正在只读分析 %d 个文件……\n", len(files))
-	allMetadata, readErrors := readMetadataBatch(exifTool, files)
-	results := make([]analysisResult, 0, len(files))
-	for i, file := range files {
-		meta, ok := allMetadata[file]
-		readErr := readErrors[file]
-		if !ok && readErr == nil {
-			readErr = fmt.Errorf("ExifTool 没有返回该文件的记录")
+	results, err := scanFiles(context.Background(), exifTool, files, nil, func(done, total int) {
+		if done > 0 {
+			fmt.Printf("  已分析 %d/%d\n", done, total)
 		}
-		if readErr != nil {
-			results = append(results, analysisResult{
-				File:   file,
-				State:  stateUnreadable,
-				Reason: readErr.Error(),
-			})
-		} else {
-			results = append(results, analyzePhotoMetadata(file, meta))
-		}
-		if (i+1)%10 == 0 || i+1 == len(files) {
-			fmt.Printf("  已分析 %d/%d\n", i+1, len(files))
-		}
+	})
+	if err != nil {
+		return err
 	}
-
 	candidates := printAnalysis(root, results)
 	if len(candidates) == 0 {
 		fmt.Println("\n没有需要自动修复的文件；未修改任何内容。")
@@ -163,10 +149,10 @@ func run(opts options) error {
 	}
 
 	fmt.Println("\n================ 修复结果 ================")
-	fmt.Printf("成功：%d\n失败并恢复：%d\n", succeeded, failed)
+	fmt.Printf("成功：%d\n未完成：%d\n", succeeded, failed)
 	fmt.Printf("备份目录名称：%s%s\n", backupPrefix, stamp)
 	if failed > 0 {
-		return fmt.Errorf("有 %d 个文件未能完成修复，程序已尝试从备份恢复", failed)
+		return fmt.Errorf("有 %d 个文件未能完成修复，请查看上面的逐项说明", failed)
 	}
 	return nil
 }
@@ -215,13 +201,12 @@ func findSupportedFilesWithContext(ctx context.Context, root string, progress fu
 		}
 		visited++
 		if entry.IsDir() {
-			if path != root && shouldSkipDirectory(entry.Name()) {
+			if isBackupDirectory(entry.Name()) {
 				return filepath.SkipDir
 			}
 			return nil
 		}
-		ext := strings.ToLower(filepath.Ext(entry.Name()))
-		if ext == ".jpg" || ext == ".jpeg" || ext == ".xmp" {
+		if supportedFile(entry.Name()) {
 			files = append(files, path)
 		}
 		if progress != nil && (visited == 1 || visited%500 == 0) {
@@ -235,15 +220,16 @@ func findSupportedFilesWithContext(ctx context.Context, root string, progress fu
 	return files, err
 }
 
-func shouldSkipDirectory(name string) bool {
-	return isBackupDirectory(name)
+func supportedFile(path string) bool {
+	ext := strings.ToLower(filepath.Ext(path))
+	return ext == ".jpg" || ext == ".jpeg" || ext == ".xmp"
 }
 
 func isBackupDirectory(name string) bool {
-	if !strings.HasPrefix(name, backupPrefix) {
+	if len(name) < len(backupPrefix) || !strings.EqualFold(name[:len(backupPrefix)], backupPrefix) {
 		return false
 	}
-	_, err := time.Parse("20060102_150405", strings.TrimPrefix(name, backupPrefix))
+	_, err := time.Parse("20060102_150405", name[len(backupPrefix):])
 	return err == nil
 }
 
@@ -274,8 +260,15 @@ func printAnalysis(root string, results []analysisResult) []analysisResult {
 			fmt.Printf("  DateTimeOriginal : %s  %s\n", result.Meta.DateTimeOriginal, result.Meta.OffsetTimeOriginal)
 			fmt.Printf("  CreateDate       : %s  %s\n", result.Meta.CreateDate, result.Meta.OffsetTimeDigitized)
 		}
-		if result.Repairable() {
+		if result.State == stateMarkerMaintenance {
+			fmt.Println("  计划             : 只刷新 IPTC 摘要")
+		} else if result.Repairable() {
 			fmt.Printf("  计划             : 两组统一为 %s%s\n", result.TargetLocal, result.TargetOffset)
+			if result.GPSReference.Status == "available" {
+				fmt.Printf("  GPS 时区         : %s\n", result.GPSReference.Timezone)
+			}
+			before, after := result.utcTimes()
+			fmt.Printf("  UTC 时刻         : %s → %s\n", firstNonEmpty(before, "未知"), after)
 		}
 		if result.Reason != "" {
 			fmt.Printf("  说明             : %s\n", result.Reason)

@@ -45,7 +45,7 @@ func analyzePhotoMetadata(file string, m metadata) analysisResult {
 	ref := buildGPSTimezoneReference(m, result)
 	if ref.Status == "available" {
 		if ref.NeedsManualReview {
-			result = analysisResult{File: file, Meta: m, State: stateAmbiguous, Reason: "GPS 时区接近偏移切换或当地时间不唯一，暂停自动修复。" + ref.Warning}
+			result = analysisResult{File: file, Meta: m, State: stateAmbiguous, Reason: ref.Warning}
 		} else {
 			result = analyzeMetadataWithTargetOffset(file, m, ref.Offset)
 		}
@@ -91,16 +91,22 @@ func buildGPSTimezoneReference(m metadata, result analysisResult) GPSTimezoneRef
 	}
 	ref.Timezone = timezoneName
 
-	centerUTC, localTime, source, ambiguity, err := timezoneReferenceTime(m, result, location)
-	if err != nil {
+	wallUTC, ambiguity, wallErr := captureInstant(firstNonEmpty(result.TargetLocal, m.SubSecDateTimeOriginal, m.DateTimeOriginal), location)
+	gpsUTC, hasGPSClock := parseGPSDateTime(m.GPSDateTime)
+	centerUTC := wallUTC
+	ref.DateSource = "拍摄当地时间"
+	if hasGPSClock {
+		centerUTC = gpsUTC
+		ref.DateSource = "GPS UTC 时间"
+	} else if wallErr != nil {
 		ref.Status = "missing_date"
 		ref.Note = "已找到地理时区，但照片缺少可用于判断当日偏移的拍摄日期。"
 		return ref
 	}
 
+	localTime := centerUTC.In(location)
 	ref.Status = "available"
 	ref.ReferenceTime = localTime.Format("2006:01:02 15:04:05")
-	ref.DateSource = source
 	_, offsetSeconds := localTime.Zone()
 	ref.Offset = formatOffset(offsetSeconds / 60)
 	if localTime.IsDST() {
@@ -130,12 +136,27 @@ func buildGPSTimezoneReference(m metadata, result analysisResult) GPSTimezoneRef
 	} else if ambiguity == "nonexistent" {
 		warnings = append(warnings, "该当地时间位于时钟拨快跳过的时段，在此时区中不存在。")
 	}
-	if transition, ok := nearestOffsetTransition(centerUTC, location, timezoneTransitionWarningWindow); ok {
-		warnings = append(warnings, fmt.Sprintf("距离时区偏移变更不足 24 小时：%s 将从 %s 调整为 %s。", transition.Local.Format("2006-01-02 15:04"), formatOffset(transition.Before/60), formatOffset(transition.After/60)))
+	if offsetSeconds%60 != 0 || abs(offsetSeconds/60) > maxOffsetMinutes {
+		warnings = append(warnings, "该历史时区偏移无法用照片的时区字段准确表示。")
+	}
+	// A GPS timestamp can be stale. It must not mask a gap, repeated hour
+	// or different seasonal rule at the actual capture wall clock.
+	transition, near := nearestOffsetTransition(centerUTC, location, timezoneTransitionWarningWindow)
+	if hasGPSClock && wallErr == nil && ambiguity == "" {
+		_, wallOffset := wallUTC.In(location).Zone()
+		if wallOffset != offsetSeconds {
+			warnings = append(warnings, "GPS 时间与拍摄当地时间对应的时区偏移不同，请核对拍摄日期。")
+		}
+		if !near {
+			transition, near = nearestOffsetTransition(wallUTC, location, timezoneTransitionWarningWindow)
+		}
+	}
+	if near {
+		warnings = append(warnings, fmt.Sprintf("拍摄前后 24 小时内有时区切换，%s 从 %s 调整为 %s。", transition.Local.Format("2006-01-02 15:04"), formatOffset(transition.Before/60), formatOffset(transition.After/60)))
 	}
 	if len(warnings) > 0 {
 		ref.NeedsManualReview = true
-		ref.Warning = strings.Join(warnings, " ") + " 照片时间可能经过 Lightroom 平移，建议人工核对。"
+		ref.Warning = strings.Join(warnings, " ")
 	}
 	ref.Note = "默认优先采用 GPS 地理时区；保留拍摄钟面时间。偏移切换前后 24 小时或当地时间不唯一时，需人工检查。"
 	return ref
@@ -160,31 +181,23 @@ func loadTimezoneLocation(name string) (*time.Location, error) {
 	return actual.(*time.Location), nil
 }
 
-func timezoneReferenceTime(m metadata, result analysisResult, location *time.Location) (time.Time, time.Time, string, string, error) {
-	if gpsUTC, ok := parseGPSDateTime(m.GPSDateTime); ok {
-		return gpsUTC, gpsUTC.In(location), "GPS UTC 时间", "", nil
-	}
-
-	value := firstNonEmpty(result.TargetLocal, m.SubSecDateTimeOriginal, m.DateTimeOriginal)
+func captureInstant(value string, location *time.Location) (time.Time, string, error) {
 	parsed, err := parseExifDate(value)
 	if err != nil {
-		return time.Time{}, time.Time{}, "", "", err
+		return time.Time{}, "", err
 	}
 	wall := parsed.Time
 	instants := possibleUTCInstants(wall, location)
-	if len(instants) > 0 {
-		ambiguity := ""
-		if len(instants) > 1 {
-			ambiguity = "ambiguous"
-		}
-		chosen := instants[0]
-		return chosen, chosen.In(location), "拍摄当地时间", ambiguity, nil
+	switch len(instants) {
+	case 0:
+		// A normalized time inside a gap is only used to find the transition.
+		local := time.Date(wall.Year(), wall.Month(), wall.Day(), wall.Hour(), wall.Minute(), wall.Second(), wall.Nanosecond(), location)
+		return local.UTC(), "nonexistent", nil
+	case 1:
+		return instants[0], "", nil
+	default:
+		return instants[0], "ambiguous", nil
 	}
-
-	// time.Date normalizes a wall time inside a spring-forward gap. Retain that
-	// result only so the UI can explain the invalid local time and nearby rule.
-	local := time.Date(wall.Year(), wall.Month(), wall.Day(), wall.Hour(), wall.Minute(), wall.Second(), wall.Nanosecond(), location)
-	return local.UTC(), local, "拍摄当地时间", "nonexistent", nil
 }
 
 func parseGPSDateTime(value string) (time.Time, bool) {
@@ -192,21 +205,19 @@ func parseGPSDateTime(value string) (time.Time, bool) {
 	if err != nil || parsed.RawOffset == "" {
 		return time.Time{}, false
 	}
-	offsetMinutes := 0
-	if parsed.RawOffset != "Z" {
-		offsetMinutes, err = parseOffset(parsed.RawOffset)
-		if err != nil {
-			return time.Time{}, false
-		}
+	offsetMinutes, err := parseOffset(parsed.RawOffset)
+	if err != nil {
+		return time.Time{}, false
 	}
 	return parsed.Time.Add(-time.Duration(offsetMinutes) * time.Minute), true
 }
 
 func possibleUTCInstants(wall time.Time, location *time.Location) []time.Time {
-	offsets := make(map[int]bool)
-	for hours := -48; hours <= 48; hours++ {
-		_, offset := wall.Add(time.Duration(hours) * time.Hour).In(location).Zone()
-		offsets[offset] = true
+	start := wall.Add(-24 * time.Hour)
+	_, initial := start.In(location).Zone()
+	offsets := map[int]bool{initial: true}
+	for _, change := range offsetTransitions(start, wall.Add(24*time.Hour), location) {
+		offsets[change.After] = true
 	}
 	instants := make([]time.Time, 0, len(offsets))
 	for offset := range offsets {
@@ -232,42 +243,38 @@ type offsetTransition struct {
 	After  int
 }
 
-func nearestOffsetTransition(center time.Time, location *time.Location, warningWindow time.Duration) (offsetTransition, bool) {
-	searchStart := center.Add(-48 * time.Hour).Truncate(time.Minute)
-	searchEnd := center.Add(48 * time.Hour)
-	previous := searchStart
-	_, previousOffset := previous.In(location).Zone()
-	var best offsetTransition
-	bestDistance := time.Duration(math.MaxInt64)
-	for cursor := previous.Add(30 * time.Minute); !cursor.After(searchEnd); cursor = cursor.Add(30 * time.Minute) {
-		_, offset := cursor.In(location).Zone()
-		if offset != previousOffset {
-			transitionUTC := locateOffsetTransition(previous, cursor, location, previousOffset)
-			_, afterOffset := transitionUTC.In(location).Zone()
-			distance := transitionUTC.Sub(center)
-			if distance < 0 {
-				distance = -distance
-			}
-			if distance <= warningWindow && distance < bestDistance {
-				bestDistance = distance
-				best = offsetTransition{UTC: transitionUTC, Local: transitionUTC.In(location), Before: previousOffset, After: afterOffset}
+// Walk the actual IANA rule boundaries instead of probing the interval every
+// 30 minutes. A zone boundary may change just the name, without moving clocks.
+func offsetTransitions(start, end time.Time, location *time.Location) []offsetTransition {
+	var changes []offsetTransition
+	for cursor := start.Add(-time.Second).In(location); cursor.Before(end); {
+		_, next := cursor.ZoneBounds()
+		if next.IsZero() || next.After(end) {
+			break
+		}
+		if !next.After(cursor) {
+			// A projected POSIX rule can end at day 365 of a leap year.
+			next = time.Date(cursor.UTC().Year()+1, 1, 1, 0, 0, 0, 0, time.UTC).In(location)
+			if next.After(end) {
+				break
 			}
 		}
-		previous = cursor
-		previousOffset = offset
+		_, before := cursor.Zone()
+		_, after := next.Zone()
+		if before != after && !next.Before(start) {
+			changes = append(changes, offsetTransition{UTC: next.UTC(), Local: next, Before: before, After: after})
+		}
+		cursor = next
 	}
-	return best, bestDistance != time.Duration(math.MaxInt64)
+	return changes
 }
 
-func locateOffsetTransition(low, high time.Time, location *time.Location, beforeOffset int) time.Time {
-	for high.Sub(low) > time.Second {
-		mid := low.Add(high.Sub(low) / 2)
-		_, offset := mid.In(location).Zone()
-		if offset == beforeOffset {
-			low = mid
-		} else {
-			high = mid
+func nearestOffsetTransition(center time.Time, location *time.Location, window time.Duration) (offsetTransition, bool) {
+	var best offsetTransition
+	for _, change := range offsetTransitions(center.Add(-window), center.Add(window), location) {
+		if best.UTC.IsZero() || change.UTC.Sub(center).Abs() < best.UTC.Sub(center).Abs() {
+			best = change
 		}
 	}
-	return high.Truncate(time.Second)
+	return best, !best.UTC.IsZero()
 }
